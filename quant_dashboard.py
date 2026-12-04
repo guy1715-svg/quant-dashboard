@@ -857,6 +857,7 @@ def render_dolpanty():
                      use_container_width=True, hide_index=True)
 
     render_stock_track_record()
+    render_sell_ratio_group_stats()
 
     # [V26.17] 사용자 요청 — "내가 보고싶은 시간때 기준으로 거래대금+괴리율+수급을 확인이 되어
     # 종목선정시 가이드를 삼으려고" 하는 온디맨드 새로고침. 아래 "날짜별 전체 스캔" 표는 감시
@@ -2061,6 +2062,111 @@ def _compute_stock_track_record(_bust):
                     "최근등장일": max(d for d, _ in items), "표본작음": len(rets) < 3})
     df = pd.DataFrame(out).sort_values(["승률%", "등장횟수"], ascending=[False, False])
     return df.reset_index(drop=True), None
+
+
+@st.cache_data(ttl=1800, show_spinner="매도율 그룹별 승률 계산 중...(병렬 조회)")
+def _compute_sell_ratio_group_stats(_bust):
+    """[7.138 2단계 검증] 7.93(1단계)에서 관찰·기록만 하던 매도율(sell_ratio_frgn/orgn)이
+    2026-11-11부터 끊김없이 15거래일 이상 쌓여, 애초 계획했던 "매도율 낮은 그룹 vs 높은 그룹
+    승률 비교"를 할 수 있는 시점이 됨. _compute_stock_track_record(1단계)와 완전히 동일한
+    "진입가(nxt_px) 대비 익일 종가 라이브 계산" 방식을 그대로 재사용 — 새 계산 방식을 만들지
+    않음. 그룹 분할은 고정 40% 임계값 대신 그때그때 실제 분포의 중앙값(median)으로 2분할 —
+    표본이 아직 크지 않은 상태에서 고정값을 쓰면 한쪽 그룹이 텅 빌 위험이 있어, 데이터가 스스로
+    분할선을 정하게 함. 외국인(sell_ratio_frgn)·기관(sell_ratio_orgn) 따로 집계."""
+    tok, key, sec = _kis()
+    if not tok:
+        return None, "KIS 키 없음"
+    rows = _fetch_pick_history(_bust)
+    if rows is None:
+        rows = mw._pick_read()
+    rows = [r for r in (rows or []) if r.get("signal") == "dolpanty_nxtprem"]
+    valid = []
+    for r in rows[-500:]:
+        code = str(r.get("code", "")).zfill(6)
+        date, px = r.get("date", ""), r.get("px")
+        if code.isdigit() and px and date and ("sell_ratio_frgn" in r or "sell_ratio_orgn" in r):
+            valid.append({"code": code, "date": date, "px": px,
+                          "frgn": r.get("sell_ratio_frgn"), "orgn": r.get("sell_ratio_orgn")})
+    if not valid:
+        return None, "매도율이 기록된 대체종배 픽 없음"
+    allowed = set()
+    for v in reversed(valid):                           # 최신 등장분 우선으로 예산 소진
+        if len(allowed) >= _TRACK_RECORD_MAX_CODES:
+            break
+        allowed.add(v["code"])
+    closes = _fetch_closes_parallel(tok, key, sec, allowed)
+
+    import statistics
+
+    def _group_rows(sr_key, label):
+        vals = [v[sr_key] for v in valid if v[sr_key] is not None and v["code"] in allowed]
+        if len(vals) < 10:
+            return []
+        med = statistics.median(vals)
+        low, high = [], []
+        for v in valid:
+            sr = v[sr_key]
+            if sr is None or v["code"] not in allowed:
+                continue
+            cl = closes.get(v["code"]) or {}
+            ymd = v["date"].replace("-", "")
+            later = sorted(d for d in cl if d > ymd)
+            if not later:
+                continue
+            ret = (cl[later[0]] / v["px"] - 1) * 100
+            (low if sr <= med else high).append(ret)
+        out = []
+        for gname, rets in (("낮음", low), ("높음", high)):
+            if not rets:
+                continue
+            wr = sum(1 for x in rets if x > 0) / len(rets) * 100
+            out.append({"구분": label, "그룹": gname, "기준(중앙값,%)": round(med, 1),
+                        "표본수": len(rets), "승률%": round(wr, 0),
+                        "평균수익%": round(sum(rets) / len(rets), 2)})
+        return out
+
+    rows_out = _group_rows("frgn", "외국인") + _group_rows("orgn", "기관")
+    if not rows_out:
+        return None, "익일 결과 대조 가능한 기록이 부족함(표본 10건 미만)"
+    return pd.DataFrame(rows_out), None
+
+
+def render_sell_ratio_group_stats():
+    """[7.138 2단계 검증] 사용자 요청 — 매도율 데이터가 "거래일 약 15일(3주)" 분량 쌓이면
+    승률 비교를 해보기로 7.93에서 미리 합의해둔 2단계. 다른 적중 이력 섹션(render_stock_track_record)
+    과 동일하게 종목별 KIS 조회가 필요해 자동 실행하지 않고 버튼을 눌러야 계산함."""
+    import time as _t
+    st.markdown("##### 🧪 대체종배 — 매도율 그룹별 승률 비교(2단계 검증, 참고용)")
+    st.caption("7.93에서 관찰만 하던 매도율(외인·기관)이 2026-11-11부터 쌓인 기록으로 처음 "
+               "비교해보는 결과입니다. 전체 표본을 매도율 중앙값 기준 '낮음/높음' 두 그룹으로 "
+               "나눠 익일 종가 기준 승률·평균수익률을 비교합니다 — 점수에는 아직 반영되지 "
+               "않은 참고용 수치이며, 표본이 늘수록 결과가 바뀔 수 있습니다.")
+    col1, col2 = st.columns([3, 1])
+    with col1:
+        _go = st.button("🔍 조회(종목 수에 따라 시간이 걸릴 수 있음)", key="sellratio_calc_btn")
+    with col2:
+        if st.button("🔄 새로고침", key="sellratio_refresh"):
+            _compute_sell_ratio_group_stats.clear()
+            st.session_state["sellratio_shown"] = True
+            _go = True
+    if _go:
+        st.session_state["sellratio_shown"] = True
+    if not st.session_state.get("sellratio_shown"):
+        st.caption("버튼을 눌러야 계산합니다(종목별로 KIS 조회가 필요해 자동 실행하지 않습니다).")
+        return
+    try:
+        df, err = _compute_sell_ratio_group_stats(_t.time() // 1800)
+    except Exception as _e:
+        st.error(f"계산 중 오류 발생: {type(_e).__name__}")
+        return
+    if err:
+        st.info(err)
+        return
+    st.dataframe(
+        df.style.apply(lambda r: [f"background-color:{_pct_color(r['평균수익%'])}22"] * len(r), axis=1),
+        use_container_width=True, hide_index=True)
+    if (df["표본수"] < 15).any():
+        st.caption("⚠️ 그룹별 표본이 아직 15건 미만인 경우가 있습니다 — 추세로 확정 짓기엔 이릅니다.")
 
 
 def render_stock_track_record():
