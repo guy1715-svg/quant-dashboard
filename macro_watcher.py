@@ -4607,6 +4607,84 @@ def _krx_vol_snapshot_read():
         return {}
 
 
+# [7.140] 사용자 요청 — "전일 거래량이 1,709,078인데 현재 09:24 기준 151,847, 전일 대비
+# 오늘 시간기준으로 비교하고 싶다". KIS API는 '오늘' 분봉만 제공하고(_prev_3min_high가 쓰는
+# inquire-time-itemchartprice는 당일 전용) 과거 날짜의 분 단위 누적거래량을 사후 조회할 방법이
+# 없음 — 그래서 check_krx_vol_snapshot(V26.21, 장마감 직후 1회)과 같은 패턴으로, 앞으로
+# 직접 쌓아가는 방식을 택함(오늘 기록분은 내일부터 비교 대상이 됨). 사용자가 선택한 범위
+# ("시스템이 감시하는 종목만")에 맞춰, 다른 상시 스캐너와 동일한 모집단(_lineup_plus_turnover,
+# 라인업+거래대금상위 top40)을 5분 간격으로 기록 — 매 60초 사이클마다 전부 재조회하면 API
+# 호출이 과도해져 5분 버킷당 1회로 제한.
+_VOL_SNAP_BUCKET_MIN = 5
+_VOL_SNAP_WINDOW = (9 * 60, 15 * 60 + 30)        # 정규장(09:00~15:30)만
+_INTRADAY_VOL_LOG_KEEP_DAYS = 10                 # 최근 10거래일치만 보관(용량 관리)
+INTRADAY_VOL_LOG_FILE = os.path.join(BASE, "intraday_vol_log.json")
+
+
+def _intraday_vol_log_read():
+    try:
+        with open(INTRADAY_VOL_LOG_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def check_intraday_vol_snapshot(token, key, secret, now_kst, state, lineup):
+    """[7.140] 정규장(09:00~15:30) 동안 5분 간격으로 감시 종목(라인업+거래대금상위 top40)의
+    누적거래량을 날짜·시각별로 기록 — '전일 동시각 대비 거래량 비율'을 나중에 계산할 수 있게
+    함(_vol_same_time_ratio). 텔레그램 발송 없음."""
+    m = now_kst.hour * 60 + now_kst.minute
+    if not (_VOL_SNAP_WINDOW[0] <= m <= _VOL_SNAP_WINDOW[1]):
+        return
+    if m % _VOL_SNAP_BUCKET_MIN != 0:
+        return
+    today = now_kst.strftime("%Y-%m-%d")
+    bucket = now_kst.strftime("%H:%M")
+    _marker = f"{today} {bucket}"
+    if state.get("vol_snap_bucket") == _marker:
+        return                                   # 이미 이 버킷 기록함(같은 분 중복 사이클 방지)
+    state["vol_snap_bucket"] = _marker
+    codes = _lineup_plus_turnover(token, key, secret, lineup, top=40)
+    snap = {}
+    for code, _name in codes:
+        _, _, _, vol = _price_turnover_vol(token, key, secret, code, mrkt="J")
+        if vol:
+            snap[code] = vol
+    if not snap:
+        return
+    log = _intraday_vol_log_read()
+    log.setdefault(today, {})[bucket] = snap
+    for d in sorted(log)[:-_INTRADAY_VOL_LOG_KEEP_DAYS]:
+        del log[d]
+    _atomic_write_json(INTRADAY_VOL_LOG_FILE, log)
+
+
+def _vol_same_time_ratio(log, code, now_kst, today_vol):
+    """'오늘 지금까지의 누적거래량'(today_vol, 호출부가 이미 조회한 값을 받음 — 중복 API 호출
+    방지)을 '가장 최근 기록된 거래일의 같은 시각(이하 가장 가까운 버킷)까지의 누적거래량'과
+    비교. 기록이 없으면(이 종목을 처음 지켜보는 경우·기록 시작 당일 등) 지어내지 않고 None.
+    반환: {"ratio_pct", "prev_day", "prev_bucket", "prev_vol"} 또는 None."""
+    if not log or not today_vol:
+        return None
+    today = now_kst.strftime("%Y-%m-%d")
+    bucket = now_kst.strftime("%H:%M")
+    prev_days = sorted(d for d in log if d < today)
+    if not prev_days:
+        return None
+    prev_day = prev_days[-1]
+    day_log = log.get(prev_day) or {}
+    candidates = sorted(b for b in day_log if b <= bucket)
+    if not candidates:
+        return None
+    prev_bucket = candidates[-1]
+    prev_vol = (day_log.get(prev_bucket) or {}).get(code)
+    if not prev_vol:
+        return None
+    return {"ratio_pct": round(today_vol / prev_vol * 100), "prev_day": prev_day,
+            "prev_bucket": prev_bucket, "prev_vol": prev_vol}
+
+
 def _daily_setup(token, key, secret, code, px):
     """일봉 셋업 — inquire-daily-price 최근 30일. ma5/ma20/이격/기준선(26)/돌파·근접/5일선위/20일평균거래대금."""
     try:
@@ -10155,6 +10233,13 @@ def main():
                         check_krx_vol_snapshot(tok, kis_key, kis_secret, now, st)
                     except Exception as _kvse:
                         print("KRX거래량 스냅샷 오류:", _kvse)
+                    # [7.140] 사용자 요청 — "전일 동시각 대비 거래량 비율"을 대시보드에서 보고
+                    # 싶다는 요청 대응. 정규장 동안 5분 간격으로 감시 종목 누적거래량 기록(함수
+                    # 내부에서 윈도·버킷 중복을 직접 체크하므로 매 사이클 호출해도 안전).
+                    try:
+                        check_intraday_vol_snapshot(tok, kis_key, kis_secret, now, st, _lineup)
+                    except Exception as _ivse:
+                        print("동시각 거래량 스냅샷 오류:", _ivse)
                     # [V23.8] 내 관심종목 타점 검색기 — my_watch.json 종목 실시간 감시
                     try:
                         check_my_watch(tok, kis_key, kis_secret, now, st, token_tg, chat_id)
@@ -10396,6 +10481,13 @@ def main():
                                      filename="investor_flow_log.json")
             except Exception as _ifle:
                 print("수급상위 스캔로그 업로드 오류:", _ifle)
+            # [7.140] 동시각 거래량 로그(intraday_vol_log.json)도 같은 방식으로 업로드 — 대시보드가
+            # 클라우드에서 "전일 동시각 대비" 비율을 계산하려면 이 파일을 읽어야 함.
+            try:
+                push_snapshot_github(json.dumps(_intraday_vol_log_read(), ensure_ascii=False),
+                                     filename="intraday_vol_log.json")
+            except Exception as _ivle:
+                print("동시각 거래량로그 업로드 오류:", _ivle)
         except Exception as e:
             # [V26.10] 사용자 제보 — 같은 종목·같은 알림이 몇 분 간격으로 5~7번씩 중복 발송됨
             # (재료주 투매반등·시가배팅·레인지매매 등). 원인: 기존엔 이 while 루프 한 사이클 전체가

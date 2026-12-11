@@ -198,6 +198,18 @@ def _render_pick_chart(token, key, secret, code, name):
         _facts.append(f"20일선 대비 {_ma20_disp:+.1f}%")
     if _vol_x:
         _facts.append(f"거래량 20일평균 대비 {_vol_x:.1f}배")
+    # [7.140] 사용자 요청 — "전일 동시각 대비 거래량 비율". KIS API가 과거 날짜의 분 단위
+    # 데이터를 안 줘서(_vol_same_time_ratio 독스트링 참고) macro_watcher.py가 정규장 중
+    # 5분 간격으로 직접 쌓아온 intraday_vol_log.json을 조회 — 기록이 없으면(기록 시작
+    # 첫날·이 종목을 처음 지켜보는 경우 등) 지어내지 않고 조용히 생략.
+    _now_kst = datetime.utcnow() + timedelta(hours=9)
+    _vol_log = _fetch_intraday_vol_log(_now_kst.timestamp() // 60)
+    if _vol_log is None:
+        _vol_log = mw._intraday_vol_log_read()
+    _vol_same_time = mw._vol_same_time_ratio(_vol_log, code, _now_kst, _last["거래량"])
+    if _vol_same_time:
+        _facts.append(f"전일 동시각({_vol_same_time['prev_bucket']}) 대비 "
+                      f"{_vol_same_time['ratio_pct']}%")
     if _resist is not None:
         _facts.append(f"저항 {_resist:,.0f}원({(_resist/_cur_px-1)*100:+.1f}%)")
     if _support is not None:
@@ -1601,6 +1613,26 @@ def _fetch_nxt_scan_log(_bust):
             return None
         d = json.loads(base64.b64decode(r.json()["content"]).decode("utf-8"))
         return d if isinstance(d, list) else None
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _fetch_intraday_vol_log(_bust):
+    """[7.140] intraday_vol_log.json(정규장 5분 간격 감시종목 누적거래량 기록, macro_watcher가
+    매 루프 GitHub 'data' 브랜치에 올림) — _fetch_nxt_scan_log와 동일 패턴. 실패 시 None
+    (호출부가 로컬 mw._intraday_vol_log_read()로 폴백)."""
+    token = _gh_token()
+    headers = {"Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        r = requests.get(f"https://api.github.com/repos/{_GH_REPO}/contents/intraday_vol_log.json",
+                          headers=headers, params={"ref": _GH_DATA_BRANCH}, timeout=8)
+        if r.status_code != 200:
+            return None
+        d = json.loads(base64.b64decode(r.json()["content"]).decode("utf-8"))
+        return d if isinstance(d, dict) else None
     except Exception:
         return None
 
