@@ -3402,6 +3402,85 @@ def check_breaking_news(now_kst, state, token_tg, chat_id):
         print(f"[속보감시] {_alerted}건 발송 (수집 {len(arts)}건)")
 
 
+_KOSPI200_REBAL_KW = ("코스피200", "코스피 200")
+_KOSPI200_REBAL_ACTION_KW = ("정기변경", "편입", "편출", "구성종목 변경")
+
+
+def check_kospi200_rebalance_watch(now_kst, state, token_tg, chat_id):
+    """[7.142] 사용자가 전달한 텔레그램 갭상승 역분석 리포트에서 Gemini가 제안한 개선안
+    "코스피200 정기변경 편입 예정 공시" 감지 기능 — 사용자 승인("응, 만들어줘") 후 구현.
+
+    조사 결과(절대 추측 금지 원칙 반영): KRX가 편입/편출 '예정' 종목을 공식적으로
+    하루 전에 미리 공개하는 공식 데이터는 존재하지 않음(증권사 리서치의 사전 추정만 있고,
+    KIS API에도 관련 TR 없음) — 확인됨, 재조사 불필요. 대신 실제로 buildable한 것은
+    "공식 발표 당일(매년 6월/12월 중 하루, 주가지수운영위원회 심의 다음날) 뉴스를 감지해
+    바로 알림"으로, 실제 지수 반영일까지 통상 3~4주의 선행매수 포착 기간을 알려줄 수 있음
+    (뉴스 보도 사례 기준 — 심의 다음날 발표, 발표 후 약 3~4주 뒤 반영).
+
+    종목명을 기사 제목에서 직접 파싱해 추출하지 않음("코스피200에 N종목 신규 편입" 식으로
+    기사 제목에 전체 리스트가 다 나오지 않는 경우가 흔해 일부만 뽑으면 오히려 더 위험한
+    정보 누락 — 추측 금지 원칙) — 발표 사실 자체만 감지해 기사 원문 링크와 함께 알리고,
+    실제 편입/편출 종목 확인은 사용자가 링크를 눌러 직접 보도록 함.
+
+    감시 소스는 check_breaking_news(7.116)와 동일한 2개 경로 재사용(_naver_latest_news
+    1차 + _rss_news 2차 안전망) — _naver_news(네이버 공식 검색 API)는 이 계정에서 이미
+    401 스코프 막힘으로 영구 확인됐으므로(3419행 주석) 쓰지 않음.
+
+    발표는 반기(상/하반기)당 1회뿐이라 중복 알림 방지는 '반기' 단위(예: "2026H2")로 처리 —
+    같은 반기 안에서 같은 발표를 다루는 후속 기사가 더 나와도 추가 알림 안 보냄."""
+    mon = now_kst.month
+    if mon not in (5, 6, 11, 12):
+        return    # 발표 역사적 패턴(5월·11월 심의 → 6월·12월 반영) 밖은 스캔할 이유 없음
+    if mon in (6, 12) and now_kst.day > 15:
+        return    # 반영월 전반(상순)까지만 — 발표가 늦어지는 경우 대비 여유, 그 이후는 이미 다음 주기
+    m = now_kst.hour * 60 + now_kst.minute
+    if not ((7 * 60) <= m <= (20 * 60)):
+        return
+
+    half = "H1" if mon <= 6 else "H2"
+    year_half = f"{now_kst.year}{half}"
+    if state.get("kospi200_rebal_alerted") == year_half:
+        return    # 이번 반기분은 이미 감지·알림 완료
+
+    seen = state.get("kospi200_rebal_seen", {})
+    if seen.get("_half") != year_half:
+        seen = {"_half": year_half, "titles": []}
+    _seen_set = set(seen.get("titles") or [])
+
+    arts = []
+    try:
+        arts += _naver_latest_news(30)
+    except Exception as _e:
+        print(f"[코스피200정기변경감시] 네이버 최신뉴스 조회 실패: {type(_e).__name__}")
+    try:
+        arts += _rss_news(40, 20)   # 하루 1회성 체크라 속보감시(1시간 창)보다 넓게(20시간)
+    except Exception as _e:
+        print(f"[코스피200정기변경감시] RSS 조회 실패: {type(_e).__name__}")
+    if not arts:
+        return
+
+    for a in arts:
+        _t = (a.get("title") or "").strip()
+        if not _t or _t in _seen_set:
+            continue
+        _seen_set.add(_t)
+        if not (any(k in _t for k in _KOSPI200_REBAL_KW)
+                and any(k in _t for k in _KOSPI200_REBAL_ACTION_KW)):
+            continue
+        _link = a.get("link") or ""
+        _msg = (f"{SIG_INFO}\n📊 코스피200 정기변경 공식발표 감지\n{_t}"
+                + (f"\n{_link}" if _link else "")
+                + "\n→ 실제 지수 반영일까지 통상 3~4주 선행 매수세 유입 패턴(과거 사례 기준)."
+                  " 편입/편출 확정 종목은 기사 원문에서 직접 확인(여기서 종목 추정·자동매수 안 함).")
+        send_telegram(token_tg, chat_id, _msg)
+        state["kospi200_rebal_alerted"] = year_half
+        print(f"[코스피200정기변경감시] 발표 감지 → 알림 발송: {_t}")
+        break   # 반기당 1회만 알리면 충분 — 같은 발표를 다룬 중복기사로 스팸 방지
+
+    seen["titles"] = list(_seen_set)[-200:]
+    state["kospi200_rebal_seen"] = seen
+
+
 _NEWS_DATE_KEYS = ("datetime", "pubDate", "ptDateTime", "regDt", "writeDate", "date", "dt")
 _NEWS_SOURCE_KEYS = ("officeName", "office", "press", "source", "provider")
 
@@ -10033,6 +10112,12 @@ def main():
                 check_breaking_news(now, st, token_tg, chat_id)
             except Exception as _bne:
                 print("속보감시 오류:", _bne)
+            # 📊 [7.142] 코스피200 정기변경 공식발표 감지(5월/11월 + 6월/12월 상순) — 사용자가
+            # 전달한 갭상승 역분석 리포트의 Gemini 제안 반영(사용자 승인 "응, 만들어줘").
+            try:
+                check_kospi200_rebalance_watch(now, st, token_tg, chat_id)
+            except Exception as _kre:
+                print("코스피200정기변경감시 오류:", _kre)
             # 🌙 [V21.4] 저녁 뉴스 시황 스캐너(17:00~22:00, 당일 1회) — 내일 주목 테마·대장주 브리핑
             try:
                 check_evening_news(now, st, token_tg, chat_id, naver_id, naver_secret, gemini_key,
