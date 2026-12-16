@@ -305,7 +305,10 @@ def push_snapshot_github(json_str, filename="snapshot.json"):
 _ALERT_FEED = []      # [V13.2] 모든 텔레그램 알람의 당일 버퍼 — 메인 루프가 스냅샷으로 flush(대시보드 타임라인용)
 
 
-def send_telegram(token, chat_id, text):
+def _send_telegram_one(token, chat_id, text):
+    """[7.141] send_telegram의 기존 본문을 그대로 분리 — 채팅방 1개에 보내는 로직만 담당
+    (재시도·청크분할 동작은 전혀 안 바꿈). 여러 채팅방 동시발송(send_telegram)이 이 함수를
+    채팅방 수만큼 호출."""
     # [실전투자 안전장치] 텔레그램이 유일한 알림 채널인데 재시도가 없어서, 순간 네트워크 끊김·
     # 텔레그램 서버 일시 5xx 한 번에 손절 알림 같은 중요 메시지가 그냥 유실됐음. 청크별 최대 3회 재시도.
     _ok = False
@@ -337,7 +340,24 @@ def send_telegram(token, chat_id, text):
     except Exception as e:
         print("텔레그램 전송 실패:", e)
         _ok = False
-    # 발송 성공/실패 무관하게 피드에 기록(대시보드에서 오늘 알람 타임라인으로 표시)
+    return _ok
+
+
+def send_telegram(token, chat_id, text):
+    """[7.141] 사용자 요청 — "지인 초대가 안 돼서 새로 그룹 채팅방을 만들었는데 거기도
+    메세지가 오게 할 수 있냐". TELEGRAM_CHAT_ID에 쉼표로 여러 개를 넣으면("111,222") 그
+    전부에게 같은 메시지를 보냄 — 수백 곳의 기존 호출부(send_telegram(token_tg, chat_id, ...))
+    는 전혀 안 건드리고 이 함수 안에서만 분기. 하나라도 실패하면 전체 반환값은 False(기존과
+    동일하게 '문제 있었다'는 신호는 유지하되, 성공한 채팅방엔 메시지가 정상적으로 감)."""
+    _chat_ids = [c.strip() for c in str(chat_id).split(",") if c.strip()]
+    if not _chat_ids:
+        return False
+    _ok = True
+    for _cid in _chat_ids:
+        if not _send_telegram_one(token, _cid, text):
+            _ok = False
+    # 발송 성공/실패 무관하게 피드에 1회만 기록(대시보드에서 오늘 알람 타임라인으로 표시 —
+    # 채팅방 여러 개로 보내도 같은 메시지가 중복으로 찍히면 안 됨)
     try:
         _n = datetime.datetime.utcnow() + datetime.timedelta(hours=9)
         _ALERT_FEED.append({"day": _n.strftime("%Y%m%d"), "t": _n.strftime("%H:%M"), "text": text})
