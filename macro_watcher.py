@@ -28,6 +28,7 @@ import datetime
 import tempfile
 import traceback
 import warnings
+import subprocess
 import logging
 warnings.filterwarnings("ignore")
 # [V25.6x] google-genai SDK가 generate_content 직접 호출 시 매번 찍는 "AFC 비권장" 안내 로그 억제
@@ -3479,6 +3480,87 @@ def check_kospi200_rebalance_watch(now_kst, state, token_tg, chat_id):
 
     seen["titles"] = list(_seen_set)[-200:]
     state["kospi200_rebal_seen"] = seen
+
+
+# [7.143] 사용자 요청 — "GUI 버튼들을 텔레그램에서도 눌러서 할 수 있나?" tools_gui.py의
+# _specs 버튼 목록과 1:1 대응(라벨만 한글 명령어로 단순화 — "/"는 텔레그램 명령어 관례).
+# "📓 시장복기 보기"는 CLI 플래그가 없는 순수 로컬 GUI 파일뷰어라 대응 제외.
+_TG_CMD_MAP = {
+    "종배픽": ["--force-pick"],
+    "저녁뉴스": ["--test-news"],
+    "성적표": ["--report"],
+    "신호분석": ["--analyze"],
+    "변동성": ["--volatility"],
+    "장세판독": ["--regime"],
+    "보유종목": ["--holdings"],
+    "과거복기": ["--backfill-review", "10"],
+    "주간복기": ["--weekly-review"],
+    "유튜브정리": ["--youtube-digest"],
+}
+_TG_CMD_HELP = ("🤖 사용 가능한 명령어\n" + "\n".join(f"/{k}" for k in _TG_CMD_MAP) + "\n/도움말")
+
+
+def check_telegram_commands(token_tg, chat_id, state):
+    """[7.143] 텔레그램 채팅방에서 "/명령어"를 보내면 tools_gui.py GUI 버튼과 동일한 동작을
+    원격 실행 — 사용자 승인("두 채팅방 모두 허용", 보유종목 등 개인 금융정보가 그룹의 지인에게도
+    보일 수 있음을 설명하고 확인받음)에 따라 TELEGRAM_CHAT_ID에 등록된 채팅방이면 어디서 와도
+    허용.
+
+    실행 자체는 각 기능 함수를 이 프로세스 안에서 직접 호출하는 대신, tools_gui.py의 _run()과
+    똑같이 "이 스크립트를 해당 --플래그로 재실행하는 별도 프로세스"를 fire-and-forget(Popen,
+    대기 안 함)으로 띄움 — 이유 둘: ①GUI 버튼과 완전히 동일한 코드 경로라 동작이 100% 일치
+    보장(로직 중복·분기로 인한 미묘한 차이 위험 없음) ②일부 명령(과거복기 10일 등)은 오래
+    걸릴 수 있는데, 메인 루프 안에서 직접 실행하면 그동안 다른 실시간 매매신호 감지가 전부
+    멈춰버림 — Popen은 호출 즉시 반환되므로 메인 루프는 안 막힘. (중복실행 방지용
+    macro_watcher.lock은 상시감시 루프 진입 시에만 체크되고 이런 1회성 --플래그 실행에는
+    적용 안 됨 — 지금도 감시가 켜진 채로 GUI 버튼을 눌러 쓰는 기존 사용 방식과 동일.)
+
+    오프셋(`state["tg_cmd_offset"]`)이 처음 생성되는 시점엔 과거에 쌓여있던 메시지들을
+    명령으로 오인해 실행하지 않도록, 현재 쌓인 업데이트까지는 전부 건너뛰고 번호만 맞춰둠
+    (그 이후 새로 오는 메시지부터 명령으로 인식 — 지어내서 과거 메시지에 반응하지 않음)."""
+    try:
+        _off = state.get("tg_cmd_offset")
+        _r = requests.get(f"https://api.telegram.org/bot{token_tg}/getUpdates",
+                          params=({"offset": _off, "timeout": 0} if _off is not None else {"timeout": 0}),
+                          timeout=8)
+        if _r.status_code != 200:
+            print(f"[텔레그램명령] getUpdates HTTP {_r.status_code}")
+            return
+        _updates = (_r.json() or {}).get("result", []) or []
+    except Exception as _e:
+        print(f"[텔레그램명령] getUpdates 실패: {type(_e).__name__}")
+        return
+
+    _max_id = (_off - 1) if _off is not None else -1
+    for _u in _updates:
+        _uid = _u.get("update_id")
+        if isinstance(_uid, int) and _uid > _max_id:
+            _max_id = _uid
+    if _off is None:
+        state["tg_cmd_offset"] = _max_id + 1    # 최초 1회 — 과거 쌓인 메시지는 실행 없이 건너뜀만
+        return
+
+    _allowed = set(c.strip() for c in str(chat_id).split(",") if c.strip())
+    for _u in _updates:
+        _msg = _u.get("message") or {}
+        _text = (_msg.get("text") or "").strip()
+        _cid = str((_msg.get("chat") or {}).get("id") or "")
+        if not _text.startswith("/") or _cid not in _allowed:
+            continue
+        _cmd = _text[1:].split("@")[0].split()[0] if len(_text) > 1 else ""
+        if _cmd in ("도움말", "help", "명령어"):
+            send_telegram(token_tg, _cid, _TG_CMD_HELP)
+            continue
+        _args = _TG_CMD_MAP.get(_cmd)
+        if not _args:
+            continue
+        print(f"[텔레그램명령] '/{_cmd}' 수신(chat {_cid}) → {' '.join(_args)} 실행")
+        try:
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), *_args],
+                             cwd=BASE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as _e:
+            print(f"[텔레그램명령] '/{_cmd}' 실행 실패: {type(_e).__name__}: {_e}")
+    state["tg_cmd_offset"] = _max_id + 1
 
 
 _NEWS_DATE_KEYS = ("datetime", "pubDate", "ptDateTime", "regDt", "writeDate", "date", "dt")
@@ -10118,6 +10200,12 @@ def main():
                 check_kospi200_rebalance_watch(now, st, token_tg, chat_id)
             except Exception as _kre:
                 print("코스피200정기변경감시 오류:", _kre)
+            # 🤖 [7.143] 텔레그램에서 "/보유종목" 등 명령어로 GUI 버튼 원격 실행 — 사용자 요청
+            # ("이 버튼을 텔레그램에서도 눌러서 할 수 있나?"), 두 채팅방 모두 허용으로 확정.
+            try:
+                check_telegram_commands(token_tg, chat_id, st)
+            except Exception as _tce:
+                print("텔레그램명령 감시 오류:", _tce)
             # 🌙 [V21.4] 저녁 뉴스 시황 스캐너(17:00~22:00, 당일 1회) — 내일 주목 테마·대장주 브리핑
             try:
                 check_evening_news(now, st, token_tg, chat_id, naver_id, naver_secret, gemini_key,
