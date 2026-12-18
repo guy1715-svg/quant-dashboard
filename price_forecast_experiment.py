@@ -15,6 +15,11 @@
 베이스라인을 일관되게(대부분 종목에서) 못 이기면 "진짜 예측력 없음"으로 결론 — 그 경우
 이 실험은 여기서 폐기하고 실전 신호엔 절대 연결하지 않는다.
 
+[7.147 추가] 실제 8종목 20거래일(1개월) 지평 결과 베이스라인을 못 이겼음(HANDOFF 7.146) →
+"기간을 짧게(1주~2주) 하면 더 쉬워지는지" 질문에 답하기 위해 HORIZONS_TO_TEST([5,10,20]
+거래일)로 종목별·지평별 전부 비교하도록 확장. 통상 지평이 짧을수록 노이즈 비중이 커서
+더 어려워지는 게 일반적이나, 실측으로 직접 확인.
+
 ⚠️ 샌드박스 제약: 이 환경(Claude Code 샌드박스)은 에이전트 프록시가 금융 데이터 호스트
 (finance.yahoo.com 등)를 막고 있어 실제 네트워크 테스트는 여기서 못 함 — 로직 자체는
 합성(가짜) 데이터로 전부 검증했음(test_price_forecast_experiment.py, 사용자 PC가 아닌
@@ -30,7 +35,8 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestRegressor
 
-HORIZON_DAYS = 20      # 예측 지평 — 영상 사례(한 달 뒤)와 맞춰 거래일 기준 약 1개월
+HORIZON_DAYS = 20      # 기본 예측 지평(영상 사례와 맞춤) — 단일 호출 시 기본값
+HORIZONS_TO_TEST = [5, 10, 20]  # 7.147: "짧은 지평이 더 쉬운가?" 질문 검증 — 1주/2주/1개월
 MIN_TRAIN_DAYS = 250   # 최소 학습 데이터(약 1년치) — 이보다 적으면 그 시점은 평가 안 함
 EVAL_STRIDE_DAYS = 20  # 평가 시점 간격 — 겹치지 않게 20거래일(약 1개월)마다 1번
 
@@ -138,28 +144,45 @@ def summarize(results, name):
             "model_dir_acc": float(model_dir), "beat_naive": beat}
 
 
-def main():
-    all_summary = []
+def main(horizons=None):
+    """지평(horizon)별로 비교 — 짧은 지평(1주)이 긴 지평(1개월)보다 더 맞히기 쉬운지도 확인."""
+    horizons = horizons if horizons is not None else HORIZONS_TO_TEST
+    all_summary_by_horizon = {h: [] for h in horizons}
     for ticker, name in DEFAULT_TICKERS:
         print(f"\n[{name}({ticker})] 데이터 수집 중...")
         df = fetch_history(ticker)
-        if df is None or len(df) < MIN_TRAIN_DAYS + HORIZON_DAYS + EVAL_STRIDE_DAYS:
-            print("  데이터 부족/수집 실패 — 건너뜀")
+        if df is None:
+            print("  데이터 수집 실패 — 건너뜀")
             continue
-        results = walk_forward_eval(df)
-        s = summarize(results, name)
-        if s:
-            all_summary.append(s)
+        for h in horizons:
+            if len(df) < MIN_TRAIN_DAYS + h + EVAL_STRIDE_DAYS:
+                print(f"  [{h}거래일 지평] 데이터 부족 — 건너뜀")
+                continue
+            results = walk_forward_eval(df, horizon=h)
+            s = summarize(results, f"{name} — {h}거래일 뒤")
+            if s:
+                all_summary_by_horizon[h].append(s)
 
-    if not all_summary:
+    print("\n\n=== 지평(horizon)별 종합 결론 ===")
+    any_evaluated = False
+    for h in horizons:
+        summaries = all_summary_by_horizon[h]
+        if not summaries:
+            print(f"{h}거래일 뒤: 평가된 종목 없음")
+            continue
+        any_evaluated = True
+        beat_count = sum(1 for s in summaries if s["beat_naive"])
+        avg_dir_acc = sum(s["model_dir_acc"] for s in summaries) / len(summaries)
+        print(f"{h}거래일 뒤: 베이스라인보다 나은 종목 {beat_count}/{len(summaries)}"
+              f" · 평균 방향성적중률 {avg_dir_acc*100:.1f}%")
+
+    if not any_evaluated:
         print("\n평가된 종목 없음 — 네트워크/데이터 확인 필요")
         return
-    beat_count = sum(1 for s in all_summary if s["beat_naive"])
-    print(f"\n\n=== 전체 결론 ({len(all_summary)}개 종목) ===")
-    print(f"베이스라인보다 나은 종목: {beat_count}/{len(all_summary)}")
-    print("※ 1~2종목만 잘 맞는 건 우연일 수 있음 — 대부분 종목에서 일관되게 베이스라인을")
-    print("  이겨야 '진짜 예측력'으로 볼 수 있음(영상 속 1종목 성공 사례는 증거로는 약함).")
-    print("※ 여기서 베이스라인을 못 이기면, 이 실험은 폐기하고 실전 신호엔 연결하지 않습니다.")
+    print("\n※ 1~2종목만 잘 맞는 건 우연일 수 있음 — 대부분 종목·대부분 지평에서 일관되게")
+    print("  베이스라인을 이겨야 '진짜 예측력'으로 볼 수 있음(영상 속 1종목 성공 사례는 증거로는 약함).")
+    print("  방향성적중률이 50%(동전던지기) 근처면, 지평을 더 줄여도 예측력은 없다고 봐야 함.")
+    print("※ 모든 지평에서 베이스라인을 못 이기면, 이 실험은 폐기하고 실전 신호엔 연결하지 않습니다.")
 
 
 if __name__ == "__main__":
