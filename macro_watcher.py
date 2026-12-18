@@ -2978,6 +2978,16 @@ def check_dart_disclosures(now_kst, state, token_tg, chat_id, dart_key, kis_key=
         if not (_neg or _pos or _perf or _is_agm):
             continue
         sent[_rcp] = True
+        # [7.149] 사용자 요청 — 시총 1000억원 이하 소형주 공시는 전부 스킵(노이즈 회피).
+        #   아래 자사주반전 분기에서도 이 값을 재사용(시총 중복조회 방지).
+        _mc = None
+        if _tok:
+            try:
+                _mc = _market_cap(_tok, kis_key, kis_secret, _stock)
+            except Exception:
+                _mc = None
+            if _mc is not None and _mc <= 1000:
+                continue
         _url = f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={_rcp}"
         # ── 악재/실적은 정보 알림 ──
         if _neg:
@@ -3023,11 +3033,6 @@ def check_dart_disclosures(now_kst, state, token_tg, chat_id, dart_key, kis_key=
         _is_buyback = ("자기주식" in _nm and "취득" in _nm
                        and not any(k in _nm for k in ("해지", "처분", "매도", "반대매매", "종료")))
         if _is_buyback and ((_chg or 0) <= -2.0):     # 취득(매입)만 — 신탁해지·처분은 오히려 매입중단(제외)
-            _mc = None
-            try:
-                _mc = _market_cap(_tok, kis_key, kis_secret, _stock)
-            except Exception:
-                pass
             _big = " · 대형주(반전 탄력↑)" if (_mc and _mc >= 10000) else ""
             _bstop = int(_px * 0.97)
             send_telegram(token_tg, chat_id,
