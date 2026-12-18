@@ -1033,21 +1033,36 @@ def _scorecard_report(token, key, secret, now_kst, token_tg, chat_id):
     print(f"[성적표] 아침 {len(_morning)}건 · 저녁 {len(_evening)}건 · 오늘등록 {len(_today_on)}건 발송")
 
 
-def _daily_ohlc(token, key, secret, code):
-    """종목 최근 일봉 {YYYYMMDD: {'o':시가,'h':고가,'c':종가}} — 청산 타이밍 분석용(1콜). 실패 시 {}."""
+def _daily_ohlc(token, key, secret, code, date_from=None, date_to=None):
+    """종목 일봉 {YYYYMMDD: {'o':시가,'h':고가,'c':종가}} — 청산 타이밍 분석용(1콜). 실패 시 {}.
+    [7.150] date_from/date_to(YYYYMMDD) 지정 시 기간별시세(inquire-daily-itemchartprice,
+    FHKST03010100 — `_index_daily_range`에서 이미 쓰는 동일 패턴)로 해당 구간 전체 조회.
+    미지정 시 기존처럼 inquire-daily-price(날짜범위 없음 → 최근 ~30거래일만, V26.32 확인됨)."""
     try:
-        r = requests.get(f"{KIS_BASE}/uapi/domestic-stock/v1/quotations/inquire-daily-price",
-                         headers={"authorization": f"Bearer {token}", "appkey": key,
-                                  "appsecret": secret, "tr_id": "FHKST01010400"},
-                         params={"fid_cond_mrkt_div_code": "J", "fid_input_iscd": code,
-                                 "fid_period_div_code": "D", "fid_org_adj_prc": "1"}, timeout=6)
+        if date_from:
+            r = requests.get(f"{KIS_BASE}/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice",
+                             headers={"authorization": f"Bearer {token}", "appkey": key,
+                                      "appsecret": secret, "tr_id": "FHKST03010100"},
+                             params={"fid_cond_mrkt_div_code": "J", "fid_input_iscd": code,
+                                     "fid_input_date_1": date_from, "fid_input_date_2": date_to,
+                                     "fid_period_div_code": "D", "fid_org_adj_prc": "1"}, timeout=8)
+            _rows = r.json().get("output2", []) or []
+        else:
+            r = requests.get(f"{KIS_BASE}/uapi/domestic-stock/v1/quotations/inquire-daily-price",
+                             headers={"authorization": f"Bearer {token}", "appkey": key,
+                                      "appsecret": secret, "tr_id": "FHKST01010400"},
+                             params={"fid_cond_mrkt_div_code": "J", "fid_input_iscd": code,
+                                     "fid_period_div_code": "D", "fid_org_adj_prc": "1"}, timeout=6)
+            _rows = r.json().get("output", []) or []
         out = {}
-        for x in (r.json().get("output", []) or []):
+        for x in _rows:
             if isinstance(x, dict):
                 _d = x.get("stck_bsop_date")
                 _o, _h, _c = _to_int(x.get("stck_oprc")), _to_int(x.get("stck_hgpr")), _to_int(x.get("stck_clpr"))
                 if _d and _o and _c:
                     out[_d] = {"o": _o, "h": _h or _c, "c": _c}
+        if date_from and _rows and not out:
+            print(f"[일봉기간조회 진단] 응답은 왔으나 파싱 0건({code}) — 필드명 확인 필요: {list(_rows[0].keys())[:10]}")
         return out
     except Exception:
         return {}
@@ -1072,20 +1087,37 @@ def _daily_opens(token, key, secret, code):
         return {}
 
 
-def _daily_closes(token, key, secret, code):
-    """종목 최근 일봉 종가 맵 {YYYYMMDD: 종가} — inquire-daily-price. 실패 시 {}."""
+def _daily_closes(token, key, secret, code, date_from=None, date_to=None):
+    """종목 일봉 종가 맵 {YYYYMMDD: 종가} — inquire-daily-price. 실패 시 {}.
+    [7.150] date_from/date_to(YYYYMMDD) 지정 시 기간별시세(inquire-daily-itemchartprice,
+    FHKST03010100)로 해당 구간 전체 조회 — 미지정 시 기존처럼 최근 ~30거래일만(V26.32 확인됨).
+    배경: `_analyze_history`(--analyze/`/신호분석`)가 날짜범위 없이 이 함수를 써서, 신호일이
+    ~30거래일보다 오래되면 '다음 거래일'을 못 찾고 그 대신 현재 시점 기준 가장 오래된 조회일
+    (실제로는 신호일로부터 몇 주~몇 달 뒤)을 엉뚱하게 '다음날 종가'로 쓰던 버그 수정용."""
     try:
-        r = requests.get(f"{KIS_BASE}/uapi/domestic-stock/v1/quotations/inquire-daily-price",
-                         headers={"authorization": f"Bearer {token}", "appkey": key,
-                                  "appsecret": secret, "tr_id": "FHKST01010400"},
-                         params={"fid_cond_mrkt_div_code": "J", "fid_input_iscd": code,
-                                 "fid_period_div_code": "D", "fid_org_adj_prc": "1"}, timeout=6)
+        if date_from:
+            r = requests.get(f"{KIS_BASE}/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice",
+                             headers={"authorization": f"Bearer {token}", "appkey": key,
+                                      "appsecret": secret, "tr_id": "FHKST03010100"},
+                             params={"fid_cond_mrkt_div_code": "J", "fid_input_iscd": code,
+                                     "fid_input_date_1": date_from, "fid_input_date_2": date_to,
+                                     "fid_period_div_code": "D", "fid_org_adj_prc": "1"}, timeout=8)
+            _rows = r.json().get("output2", []) or []
+        else:
+            r = requests.get(f"{KIS_BASE}/uapi/domestic-stock/v1/quotations/inquire-daily-price",
+                             headers={"authorization": f"Bearer {token}", "appkey": key,
+                                      "appsecret": secret, "tr_id": "FHKST01010400"},
+                             params={"fid_cond_mrkt_div_code": "J", "fid_input_iscd": code,
+                                     "fid_period_div_code": "D", "fid_org_adj_prc": "1"}, timeout=6)
+            _rows = r.json().get("output", []) or []
         out = {}
-        for x in (r.json().get("output", []) or []):
+        for x in _rows:
             if isinstance(x, dict):
                 _d = x.get("stck_bsop_date"); _c = _to_int(x.get("stck_clpr"))
                 if _d and _c:
                     out[_d] = _c
+        if date_from and _rows and not out:
+            print(f"[일봉기간조회 진단] 응답은 왔으나 파싱 0건({code}) — 필드명 확인 필요: {list(_rows[0].keys())[:10]}")
         return out
     except Exception:
         return {}
@@ -1123,24 +1155,46 @@ def _analyze_history(token, key, secret, now_kst, token_tg, chat_id):
         return
     from collections import defaultdict
     _by_kind = defaultdict(list)
-    _cache = {}
     # [V26.7] 사용자 제보("브리핑 건수가 계속 줄어든다") — 예전엔 '전체 통틀어 최근 200건'만 봐서,
     # 시가배팅·종배그림자처럼 자주 뜨는 신호가 계속 쌓이면 브리핑·눌림타점처럼 드물게 뜨는 신호가
     # 그 200건 창에서 밀려나 분석에서 빠지는 문제가 있었음(종류별이 아니라 전체 기준 슬라이스라
     # 발생빈도 낮은 신호일수록 불리). 종목코드별로 _daily_closes를 캐싱해 재조회를 막고 있어서
     # 전체를 다 봐도 API 비용은 '고유 종목 수'에 비례할 뿐 — SCORECARD_FILE 자체가 이미 2000건
     # 상한이 있어 무한정 커지지 않으므로 별도 슬라이스 없이 그대로 처리.
+    _valid = []                                     # (code, ymd, px, kind)
+    _min_date_by_code = {}
     for r in rows:
         code, date, px, kind = str(r.get("code", "")).zfill(6), r.get("date", ""), r.get("px"), r.get("kind")
         if not (code.isdigit() and px and kind and date):
             continue
         _ymd = date.replace("-", "")
-        if code not in _cache:
-            _cache[code] = _daily_closes(token, key, secret, code)
-        _cl = _cache[code]
+        _valid.append((code, _ymd, px, kind))
+        if code not in _min_date_by_code or _ymd < _min_date_by_code[code]:
+            _min_date_by_code[code] = _ymd
+    # [7.150 버그수정] 기존엔 날짜범위 없이 _daily_closes(code)를 호출해 inquire-daily-price가
+    # 주는 '현재 시점 기준 최근 ~30거래일'만 받았음(V26.32에 이미 문서화된 동작). 신호일이 그보다
+    # 오래되면 그 구간 안엔 신호 다음날이 전혀 없는데도 "_later = 구간 내 신호일보다 큰 날짜 전부"가
+    # 비어있지 않아서, 엉뚱하게 '현재 기준 ~30거래일 전(=신호일로부터 몇 주~몇 달 뒤)'을 '다음날
+    # 종가'로 써버림 — 실측 결과가 전 신호군에서 일관되게 비정상적으로 나쁘게(-10~-40%대) 나온 원인.
+    # 수정: 종목별로 '그 종목의 가장 오래된 신호일'부터 오늘까지 기간별시세(_daily_closes date_from
+    # 지정)로 조회해 실제 다음 거래일을 받음.
+    _today_ymd = now_kst.strftime("%Y%m%d")
+    _cache = {code: _daily_closes(token, key, secret, code, date_from=_md, date_to=_today_ymd)
+              for code, _md in _min_date_by_code.items()}
+    for code, _ymd, px, kind in _valid:
+        _cl = _cache.get(code) or {}
         _later = sorted(d for d in _cl if d > _ymd)   # 신호 다음 거래일들
-        if _later:
-            _by_kind[kind].append((_cl[_later[0]] / px - 1) * 100)   # 익일 종가 대비 %
+        if not _later:
+            continue
+        _next = _later[0]
+        # [7.150 안전장치] 기간별시세 조회가 어떤 이유로든(공휴일 데이터 누락·API 쪽 범위 제한 등)
+        # 신호일 바로 다음 거래일을 못 받았다면, '한참 뒤 날짜'를 다음날로 오인하던 원래 버그가
+        # 재발할 수 있음 — 신호일로부터 10일(달력일, 연휴 감안) 넘게 떨어진 날짜는 아예 집계 제외
+        # (틀린 숫자를 내느니 "모른다"가 안전).
+        _gap_days = (datetime.datetime.strptime(_next, "%Y%m%d") - datetime.datetime.strptime(_ymd, "%Y%m%d")).days
+        if _gap_days > 10:
+            continue
+        _by_kind[kind].append((_cl[_next] / px - 1) * 100)   # 익일 종가 대비 %
     if not any(_by_kind.values()):
         send_telegram(token_tg, chat_id, "📊 신호 분석 — 익일 결과 대조 가능한 기록이 아직 없음(최근 신호는 내일 이후 집계).")
         return
@@ -1168,17 +1222,31 @@ def _analyze_exit_timing(token, key, secret, now_kst, token_tg, chat_id):
     if not _picks:
         send_telegram(token_tg, chat_id, "📊 종배 청산분석 — 종배 기록 없음(감시 며칠 돌린 PC에서).")
         return
-    _ohlc, _nxt_cache = {}, {}
+    # [7.150 버그수정] _analyze_history와 동일한 결함 — 날짜범위 없이 _daily_ohlc(code)를 부르면
+    # '현재 기준 최근 ~30거래일'만 받아서, 신호일이 그보다 오래되면 한참 뒤 날짜를 '다음날'로
+    # 오인했음. 종목별 '가장 오래된 신호일'부터 오늘까지 기간별시세로 미리 전부 받아둠.
+    _today_ymd = now_kst.strftime("%Y%m%d")
+    _min_date_by_code = {}
+    for p in _picks:
+        cd = str(p.get("code", "")).zfill(6)
+        _pdate = str(p.get("date", "")).replace("-", "")
+        if cd.isdigit() and _pdate and (cd not in _min_date_by_code or _pdate < _min_date_by_code[cd]):
+            _min_date_by_code[cd] = _pdate
+    _ohlc = {cd: _daily_ohlc(token, key, secret, cd, date_from=_md, date_to=_today_ymd)
+             for cd, _md in _min_date_by_code.items()}
+    _nxt_cache = {}
     _agg = {k: {"open": [], "high": [], "close": []} for k in ("전체", "NXT거래", "NXT미거래")}
     for p in _picks:
         cd = str(p.get("code", "")).zfill(6); px = p.get("px") or 0
         if not px:
             continue
-        if cd not in _ohlc:
-            _ohlc[cd] = _daily_ohlc(token, key, secret, cd)
         _pdate = str(p.get("date", "")).replace("-", "")
-        _nx = next((d for d in sorted(_ohlc[cd]) if d > _pdate), None)
+        _nx = next((d for d in sorted(_ohlc.get(cd) or {}) if d > _pdate), None)
         if not _nx:
+            continue
+        # [7.150 안전장치] _analyze_history와 동일 — 신호일로부터 10일(달력일) 넘게 떨어진 날짜는
+        # 조회 누락 등으로 '다음 거래일'이 아닐 수 있어 집계 제외(틀린 숫자보다 "모른다"가 안전).
+        if (datetime.datetime.strptime(_nx, "%Y%m%d") - datetime.datetime.strptime(_pdate, "%Y%m%d")).days > 10:
             continue
         _bar = _ohlc[cd][_nx]
         _gopen = (_bar["o"] / px - 1) * 100
@@ -2978,6 +3046,16 @@ def check_dart_disclosures(now_kst, state, token_tg, chat_id, dart_key, kis_key=
         if not (_neg or _pos or _perf or _is_agm):
             continue
         sent[_rcp] = True
+        # [7.149] 사용자 요청 — 시총 1000억원 이하 소형주 공시는 전부 스킵(노이즈 회피).
+        #   아래 자사주반전 분기에서도 이 값을 재사용(시총 중복조회 방지).
+        _mc = None
+        if _tok:
+            try:
+                _mc = _market_cap(_tok, kis_key, kis_secret, _stock)
+            except Exception:
+                _mc = None
+            if _mc is not None and _mc <= 1000:
+                continue
         _url = f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={_rcp}"
         # ── 악재/실적은 정보 알림 ──
         if _neg:
@@ -3023,11 +3101,6 @@ def check_dart_disclosures(now_kst, state, token_tg, chat_id, dart_key, kis_key=
         _is_buyback = ("자기주식" in _nm and "취득" in _nm
                        and not any(k in _nm for k in ("해지", "처분", "매도", "반대매매", "종료")))
         if _is_buyback and ((_chg or 0) <= -2.0):     # 취득(매입)만 — 신탁해지·처분은 오히려 매입중단(제외)
-            _mc = None
-            try:
-                _mc = _market_cap(_tok, kis_key, kis_secret, _stock)
-            except Exception:
-                pass
             _big = " · 대형주(반전 탄력↑)" if (_mc and _mc >= 10000) else ""
             _bstop = int(_px * 0.97)
             send_telegram(token_tg, chat_id,
