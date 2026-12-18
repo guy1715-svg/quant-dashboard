@@ -118,6 +118,31 @@
   탭은 7.61에서 같은 문제를 해결했음(pick_history.json을 GitHub data 브랜치에 별도 업로드) —
   `📊 성과 분석` 탭이 쓰는 `signal_scorecard.json` 쪽은 같은 방식을 아직 적용 안 함(다음 후보).
 
+### 7.145 버그수정 — `price_forecast_experiment.py` 실제 데이터 돌릴 때 무한대(inf) 값으로 크래시
+
+**증상**: 사용자가 PC에서 7.144 실험 스크립트를 실제로 처음 돌려봤더니 `삼성전자` 데이터
+수집 후 `RandomForestRegressor.fit` 단계에서 `ValueError: Input X contains infinity or a
+value too large for dtype('float32')` 크래시. 합성 데이터로는 못 잡았던 버그(아래 원인 참고).
+
+**원인(근본 원인 확인, 추측 아님)**: `build_features`의 `vol_chg_20 = vol.pct_change(20)` —
+실제 거래량 데이터에는 휴장·데이터 이슈 등으로 **거래량이 0인 날이 간혹 존재**함. 그 날로부터
+20거래일 뒤를 계산할 때 `(nonzero - 0) / 0` 형태가 되어 **+inf**가 만들어짐. `dropna()`는
+`NaN`만 제거하고 `inf`는 그대로 통과시키므로, 이 무한대 값이 그대로 모델 학습 데이터에
+들어가 sklearn이 거부함. 합성 테스트 데이터는 거래량을 전부 양의 난수로만 만들어서 거래량
+0인 날이 없었기 때문에 샌드박스 검증에서는 재현이 안 됐었음.
+
+**수정**: `walk_forward_eval`에서 피처+타깃을 합친 직후 `.replace([np.inf, -np.inf], np.nan)`을
+`dropna()` 앞에 추가 — 어떤 피처에서 inf가 나와도(거래량 0뿐 아니라 동일 클래스의 다른 분모
+0 케이스 전부) 한 지점에서 일괄 방어.
+
+**검증**: 기존 7건 테스트(`test_price_forecast_experiment.py`, 합성 데이터) 전부 재통과 확인.
+추가로 실제 버그를 재현하는 테스트 3건(`test_zero_volume_fix.py`) 작성·통과: (1) 거래량 0인
+날을 인위로 섞은 합성 OHLCV에서 `build_features`가 실제로 `vol_chg_20`에 +inf를 만드는지
+직접 확인(버그 경로 자체를 증명), (2) 수정된 `walk_forward_eval`이 크래시 없이 끝까지
+실행되고 결과값이 전부 유한(finite)한지 확인, (3) 수정 전 코드(`replace` 없이 `dropna()`만)는
+여전히 inf가 남고, 수정 후(`replace`+`dropna()`)는 inf가 완전히 제거됨을 직접 대조해 "수정이
+실제로 그 버그를 고쳤다"는 것 자체를 증명. `py_compile` 통과.
+
 ### 7.144 실험 전용(신규 파일, 실전 미연결) — AI 주가 절대가격 예측 실험
 
 **배경**: 사용자가 SBS "영재발굴단" 영상(학생이 만든 AI가 SK하이닉스 한 달 뒤 주가를

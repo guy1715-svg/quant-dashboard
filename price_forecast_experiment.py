@@ -103,7 +103,8 @@ def walk_forward_eval(df, horizon=HORIZON_DAYS, min_train=MIN_TRAIN_DAYS, stride
     평가시점의 N일뒤 수익률을 예측, 실제값과 비교."""
     feats = build_features(df)
     target = make_target(df, horizon)
-    data = feats.join(target.rename("target")).dropna()
+    # 거래량 0인 날 뒤에 pct_change가 무한대(inf)를 만들 수 있음(dropna()는 안 걸러짐) → 여기서 제거
+    data = feats.join(target.rename("target")).replace([np.inf, -np.inf], np.nan).dropna()
     n = len(data)
     results = []
     for train_end, eval_pos in _wf_splits(n, horizon, min_train, stride):
