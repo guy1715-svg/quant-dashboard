@@ -906,6 +906,15 @@ _DAYTRADE_KINDS = ("시가저격", "진입", "조기포착", "급증진입", "�
 # 누락돼 있었음 — 적중 종목을 "놓침"으로 잘못 세는 과소집계 버그.
 _OVERNIGHT_KINDS = ("종배픽", "브리핑", "대체종배")
 
+# [7.152] 사용자 요청("저성과 신호 발송 축소/중단") — 7.150 버그수정 후 실측된 --analyze 승률·평균수익
+#   기준으로 승률<50%·평균 손실인 신호들의 텔레그램 발송만 끈다: 진입(54건·31%·-3.2%),
+#   시가저격(501건·42%·-2.0%), 15분봉(306건·39%·-2.5%), 재료투매반등(86건·35%·-2.5%),
+#   브리핑(126건·32%·-1.3%, 단 브리핑은 종배픽 테마가점(_recent_brief_codes)의 입력데이터라
+#   해당 내부 로직엔 영향 없음 — 발송만 끔). _log_signal/scorecard 기록은 그대로 유지해
+#   --analyze 데이터 연속성 보존(장세 변화로 성과가 개선되는지 계속 추적 가능하도록).
+#   필요시 이 집합에서 이름을 빼면 즉시 재개(함수 로직 변경 불필요).
+MUTED_SIGNALS = {"진입", "시가저격", "15분봉", "재료투매반등", "브리핑"}
+
 
 def _prev_trading_day_str(now_kst, fmt="%Y-%m-%d"):
     """[실전투자 점검 발견] 직전 거래일(주말 제외) 문자열 — 단순 date-1은 월요일 아침에 '어제'가
@@ -2818,9 +2827,15 @@ def check_evening_news(now_kst, state, token_tg, chat_id, naver_id, naver_secret
         _rank_block = f"\n\n📌 네이버 많이 본 뉴스(개미 관심)\n{_ranking_txt}" if _ranking else ""
         _msg = (f"{SIG_WATCH}\n🌙 내일 참고 뉴스(헤드라인)\n{_heads}{_rank_block}\n"
                 f"※ AI 판정 미가동({_reason}) — 헤드라인만")
-    if send_telegram(token_tg, chat_id, _msg):
+    # [7.152] 저성과 신호 발송 축소 — "브리핑" 발송만 끔(위 _scorecard_append/save_auto_lineup은
+    #   이미 이 지점보다 앞에서, 발송 성공 여부와 무관하게 끝나 있으므로 종배픽 테마가점
+    #   파이프라인(_recent_brief_codes)엔 영향 없음). state["evening_news_day"]는 발송 여부와
+    #   무관하게 오늘자로 찍어야 함 — 안 찍으면 다음 폴링마다 Gemini 파이프라인이 중복 재실행되고
+    #   scorecard에 같은 브리핑이 여러 번 쌓여 --analyze 통계가 오염됨.
+    if "브리핑" in MUTED_SIGNALS or send_telegram(token_tg, chat_id, _msg):
         state["evening_news_day"] = today
-        print(f"[저녁뉴스] 브리핑 발송 — 수집 {len(arts)}건 · AI {'ON' if report else 'OFF'}")
+        print(f"[저녁뉴스] 브리핑 발송{'(뮤트)' if '브리핑' in MUTED_SIGNALS else ''} — "
+              f"수집 {len(arts)}건 · AI {'ON' if report else 'OFF'}")
 
 
 _DART_POS = ("공급계약체결", "단일판매", "수주", "기술이전", "특허권취득", "품목허가", "임상시험결과",
@@ -6024,7 +6039,9 @@ def check_material_washout(token, key, secret, now_kst, state, token_tg, chat_id
         # [V25.65] 눌림·반등 계열 5개 함수 중복알림 방지 — 같은 종목을 오늘 다른 함수가 먼저 잡았으면 스킵
         if not _claim_daily_signal(state, "pullback", cd, now_kst):
             continue
-        if send_telegram(token_tg, chat_id,
+        # [7.152] 저성과 신호 발송 축소 — "재료투매반등" in MUTED_SIGNALS면 send_telegram 호출 자체를
+        #   건너뜀(단락평가로 메시지 포맷팅도 생략). 로깅은 발송 여부와 무관하게 그대로 유지.
+        if "재료투매반등" in MUTED_SIGNALS or send_telegram(token_tg, chat_id,
                          f"{SIG_BUY}\n⚡ [재료주 투매반등·당일청산] {nm} — 고점 {int(_high):,}(+{_high_pct:.0f}%) 대비 −{_pull:.1f}% 눌림\n"
                          f"현재 {px:,}({(chg or 0):+.1f}%) · {_mat}{_prog_tag} · 거래대금 {(turn or 0)/1e8:,.0f}억\n"
                          f"진입 {px:,} · 손절 {_stop:,}({_stoppct:+.1f}%·저가이탈) · 익절 {_t1:,}(+2%·짧게)\n"
@@ -8142,7 +8159,10 @@ def check_snipers(token, key, secret, now_kst, state, token_tg, chat_id, lineup,
                 _bt = _big_trend_tag(token, key, secret, code, px)
                 _sdisp = _ma20_disparity(token, key, secret, code, px)   # [V24.5] 과열이면 눌림 목표
                 _pull = _pullback_levels(token, key, secret, code, px, chg) if (_sdisp is not None and _sdisp >= DISP_WARN) else ""
-                send_telegram(token_tg, chat_id,
+                # [7.152] 저성과 신호 발송 축소 — "시가저격" in MUTED_SIGNALS면 send_telegram 호출 자체를
+                #   건너뜀(단락평가로 메시지 포맷팅도 생략). 로깅은 발송 여부와 무관하게 그대로 유지하되,
+                #   발송 안 끈 경우엔 기존대로 실제 전송 성공 시에만 로깅(동일 가드 유지).
+                if "시가저격" in MUTED_SIGNALS or send_telegram(token_tg, chat_id,
                               f"{SIG_BUY}\n🌅[아침단타·당일청산] 🎯 시가저격 (마의구간 09:00~09:15) — {name}\n"
                               f"거래대금 {turn/1e8:,.0f}억 (임계 {need/1e8:,.0f}억·{cap}) 돌파 · {_bk} · {_mattxt}{_bt}\n"
                               f"• 현재가 {px:,}원 ({chg:+.2f}%) · {now_kst.strftime('%H:%M')} KST{_pull}\n"
@@ -8151,9 +8171,9 @@ def check_snipers(token, key, secret, now_kst, state, token_tg, chat_id, lineup,
                               f"✂️ 손절가: {_stop:,}원 (−2%)\n"
                               f"{_res_line}\n"
                               f"─────────\n"
-                              f"🔌 HTS 열어 금액 3종(프로그램·외인·기관) 모두 (+) 확인 → 타격")
-                sent[code] = True
-                _log_signal(state, now_kst, "시가저격", name, code, px)
+                              f"🔌 HTS 열어 금액 3종(프로그램·외인·기관) 모두 (+) 확인 → 타격"):
+                    sent[code] = True
+                    _log_signal(state, now_kst, "시가저격", name, code, px)
     state["sniper_sent"] = sent
     return out
 
@@ -9059,7 +9079,10 @@ def check_bar15(token, key, secret, now_kst, state, token_tg, chat_id, lineup, s
                     _htag = "관찰(과열·추격금지)" if _hot else "매수검토"
                     _foot = ("👉 지금은 추격 금지 — 위 눌림 목표까지 빠지면 그때 소량·타이트 손절"
                              if _hot else "👉 HTS 열어 ①기관 붙었나 ②이격 과열 아닌가 확인 후 타격")
-                    send_telegram(token_tg, chat_id,
+                    # [7.152] 저성과 신호 발송 축소 — 발송은 끄되 로깅은 그대로(발송 안 끈 경우는 기존대로
+                    #   실제 전송 성공 시에만 로깅, 단 send_telegram의 bool 반환을 and로 흡수).
+                    _muted15 = "15분봉" in MUTED_SIGNALS
+                    if _muted15 or send_telegram(token_tg, chat_id,
                                   f"{_prefix}\n🌅[장중단타·당일청산] 📊 {_bsize}분봉 강한 양봉 — {name} [{_htag}]\n"
                                   f"방금 막 끝난 {_bsize}분봉이 +{_move:.1f}% 강하게 올랐고 거래대금도 늘었어요.\n"
                                   f"{_nqtxt} · 🔥주도주(거래대금 랭킹 內){_bt}\n"
@@ -9070,11 +9093,11 @@ def check_bar15(token, key, secret, now_kst, state, token_tg, chat_id, lineup, s
                                   f"✂️ 손절가: {_stop:,}원 (−2%)\n"
                                   f"{_res_line}\n"
                                   f"─────────\n"
-                                  f"{_foot}")
-                    sent[_key] = True
-                    # [V25.65 버그수정] 실제 발송(주도주) 분기에 _log_signal이 없고 발송 억제(비주도주)
-                    #   분기에만 있어서, 성적표가 "실제로 안 보낸 신호"만 기록하는 정반대 상태였음(감사로 발견).
-                    _log_signal(state, now_kst, "15분봉", name, code, px)
+                                  f"{_foot}"):
+                        sent[_key] = True
+                        # [V25.65 버그수정] 실제 발송(주도주) 분기에 _log_signal이 없고 발송 억제(비주도주)
+                        #   분기에만 있어서, 성적표가 "실제로 안 보낸 신호"만 기록하는 정반대 상태였음(감사로 발견).
+                        _log_signal(state, now_kst, "15분봉", name, code, px)
                 elif sev != 2 and not _is_leader:
                     sent[_key] = True             # 비주도주 — 발송 억제(중복 방지 위해 마킹만, 기록 안 함)
         # 새 버킷이면 기준점(봉 시작가·거래대금) 갱신
@@ -9268,11 +9291,13 @@ def check_entries(token, key, secret, now_kst, state, token_tg, chat_id, lineup,
             _emat = ("🔥재료 강함(S급)" if _eng == "S" else "🟢재료 있음(A급)" if _eng == "A"
                      else "⚠️재료 미확인(순수 수급)")
             _bt = _big_trend_tag(token, key, secret, code, px)
-            send_telegram(token_tg, chat_id,
-                          f"{SIG_BUY_STRONG}\n🌅[아침단타·당일청산] 🟢 진입 시그널 — {name}\n"
-                          f"거래대금 {turn/1e8:,.0f}억(임계 {need/1e8:,.0f}↑) · {_org_txt} · 순매수 합 (+){_disp_txt} · {_emat}{_bt}\n"
-                          f"외인 {frn_amt/1e8:+,.0f}억 · 기관 {org_amt/1e8:+,.0f}억 · 현재가 {px:,} ({(chg or 0):+.2f}%) · {now_kst.strftime('%H:%M')} KST\n"
-                          f"🔌 HTS 동기화 후 원클릭 타격 · -1R 손절 세팅")
+            # [7.152] 저성과 신호 발송 축소 — 발송은 끄되 로깅(dedup 마킹 포함)은 그대로 유지.
+            if "진입" not in MUTED_SIGNALS:
+                send_telegram(token_tg, chat_id,
+                              f"{SIG_BUY_STRONG}\n🌅[아침단타·당일청산] 🟢 진입 시그널 — {name}\n"
+                              f"거래대금 {turn/1e8:,.0f}억(임계 {need/1e8:,.0f}↑) · {_org_txt} · 순매수 합 (+){_disp_txt} · {_emat}{_bt}\n"
+                              f"외인 {frn_amt/1e8:+,.0f}억 · 기관 {org_amt/1e8:+,.0f}억 · 현재가 {px:,} ({(chg or 0):+.2f}%) · {now_kst.strftime('%H:%M')} KST\n"
+                              f"🔌 HTS 동기화 후 원클릭 타격 · -1R 손절 세팅")
             sent[code] = True
             _log_signal(state, now_kst, "진입", name, code, px)   # [V17.6] 성적표 적립
     state["entry_sent"] = sent
