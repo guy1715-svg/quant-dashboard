@@ -7023,6 +7023,13 @@ def _pick_extra_score(token, key, secret, code, px, turn, ds):
     if _hi20 and px >= _hi20 * 0.99:                              # ④ 전고점 근접/돌파(신고가 흐름)
         delta += 6
         tag = (tag + " 📈전고돌파").strip()
+    # [7.151] 사용자 요청 — NXT 미거래 종목 가점. 7.150 버그수정 후 실측된 --analyze 청산타이밍 데이터:
+    #   NXT미거래가 NXT거래 대비 시초가·익일고가·종가 전 구간에서 우위(예: 익일고가 평균 +4.6% vs +2.3%,
+    #   NXT거래는 밤 재료가 NXT에 선반영돼 9시 갭이 작아지는 반면 미거래는 풀갭이 살아있기 때문으로 추정).
+    #   미확인(None, 넥스트레이드 시세 조회 실패 등)은 가점 없음 — "모른다"는 "거래가능"과 다르게 취급(안전).
+    if _nxt_tradable(token, key, secret, code) is False:
+        delta += 6
+        tag = (tag + " 🔴NXT미거래가점").strip()
     return delta, tag
 
 
