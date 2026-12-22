@@ -2661,7 +2661,7 @@ def check_evening_news(now_kst, state, token_tg, chat_id, naver_id, naver_secret
         _mdetail = ""
     # [V22.4] 오늘 거래대금 상위 20종 주입 — 뉴스 테마 vs 실제 자금 몰린 종목 교차(거래대금이 먼저)
     _vtok = kis_token(kis_key, kis_secret) if (kis_key and kis_secret) else None
-    _vrank_txt = ""; _vlead_news = ""
+    _vrank_txt = ""; _vlead_news = ""; _affl_txt = ""
     try:
         if _vtok:
             _vr = _volume_rank(_vtok, kis_key, kis_secret, top=20)
@@ -2675,12 +2675,26 @@ def check_evening_news(now_kst, state, token_tg, chat_id, naver_id, naver_secret
                 for s in _vr if s.get("turnover"))
             # [V22.5] 역방향 — 거래대금 상위 8종의 종목뉴스 조회(돈 몰린 이유·모멘텀 지속성 분석용)
             _lead = []
+            _affl_master = _krx_master_cached()   # [7.153] 7일 캐시 — 매 실행마다 새로 받지 않음
+            _affl_lines = []
             for s in [x for x in _vr if x.get("turnover")][:8]:
                 _tt = _stock_news_titles(s["code"], 3)
                 if _tt:
                     _lead.append(f"● {s['name']}({s['code']}) {s['chg']:+.1f}%·{s['turnover']/1e8:,.0f}억: "
                                  + " / ".join(_tt[:3]))
+                    # [7.153] 사용자 요청 — 모회사-자회사 실적 괴리 스크리닝. 거래대금 상위 종목의
+                    # 뉴스가 이미 재료등급 'A'(실적·영업이익·흑자전환 등 — _NEWS_A_KW)면, 같은 계열명으로
+                    # 시작하는 다른 상장사(KRX 마스터 실제 매칭, 추측 아님)를 계열 후보로 찾아 Gemini에
+                    # 참고자료로 전달(화신 실적 호조→화신정공 갭상승을 놓쳤던 12/22 실사례에서 착안).
+                    if _affl_master:
+                        _g, _gbad = _classify_catalyst_titles(_tt)
+                        if _g == "A" and not _gbad:
+                            _aff = _group_affiliate_candidates(s["name"], _affl_master)
+                            if _aff:
+                                _affl_lines.append(f"- {s['name']}({s['code']}) 실적 뉴스 → 계열 후보: "
+                                                    + ", ".join(f"{n}({c})" for n, c in _aff))
             _vlead_news = "\n".join(_lead)
+            _affl_txt = "\n".join(_affl_lines)
     except Exception as _vre:
         print("거래대금랭킹 주입 오류:", _vre)
     _buzz = _topic_buzz(arts)                              # [V25.50 D] 뉴스 화제성 랭킹(반복 언급=심리 몰림)
@@ -2735,7 +2749,14 @@ def check_evening_news(now_kst, state, token_tg, chat_id, naver_id, naver_secret
                    "⑧ [오늘 거래대금 상위]에 '⚠️단기과열' 태그가 붙은 종목(전일 +15%↑ 급등)은, 직접재료(A/A-)가 "
                    "명확히 확인되지 않으면 📌주목 테마에서 반드시 제외해라 — 거래대금·모멘텀만으로는 재진입 근거 부족하다 "
                    "(실사용에서 확인된 실패 사례: 전일+21%·이격+22%·재료불명 종목을 추천했다가 다음날 장중 -16.6%까지 밀림).★★\n"
+                   "★★중요8: [계열사 실적 괴리 후보]는 오늘 거래대금 상위 종목 중 실적(영업이익·흑자전환 등) 호재 "
+                   "뉴스가 있던 종목과 이름이 같은 계열(상호 접두어 공유)로 추정되는 다른 상장사 목록이야(KRX 상장사 "
+                   "명부 실제 매칭 — 추측 아님). 모회사 실적 발표 때 자회사 실적도 함께 언급되거나, 그 여파로 자회사가 "
+                   "다음날 갭상승하는 경우가 있어(실사례: 화신 실적 호조 다음날 화신정공 갭상승을 놓침). 단, 이름이 "
+                   "비슷하다는 이유만으로 추천하지 마라 — 그 계열사 자체의 당일 거래대금·추가 공시/뉴스가 뒷받침될 "
+                   "때만 📌주목 테마에 반영하고, 뒷받침이 없으면 참고 수준으로만 한 줄 언급해라.★★\n"
                    f"[실측 시장데이터]\n{_mdetail}\n\n"
+                   f"[계열사 실적 괴리 후보]\n{_affl_txt or '(해당 없음)'}\n\n"
                    f"[뉴스 화제성 랭킹]\n{_buzz or '(집계 없음)'}\n\n"
                    f"[네이버 많이 본 뉴스]\n{_ranking_txt}\n\n"
                    f"[오늘 거래대금 상위]\n{_vrank_txt or '(조회 실패)'}\n\n"
@@ -4391,6 +4412,32 @@ def _krx_name_to_code(name, master):
     """[7.113] 종목명 → 코드 — 정확히 일치하는 경우만 인정(추측 매칭 안 함). 못 찾으면 None
     → 호출부가 "코드 미확인"으로 표시(틀린 코드를 자신 있게 붙이는 것보다 안전)."""
     return master.get(name.strip()) if name else None
+
+
+def _group_affiliate_candidates(name, master, max_n=5):
+    """[7.153] 사용자 요청("모회사-자회사 실적 괴리율 스크리닝") — 화신(모회사) 실적 호조 뉴스가
+    있던 날, 화신정공(자회사)이 갭상승했는데 시스템이 놓친 실사례(갭상승 역분석 12/22)에서 착안.
+    추측 매핑표를 만들지 않고(틀린 계열관계를 단정하는 리스크 회피), KRX 전체 상장사 마스터
+    (master=_krx_master_cached(), 실제 명칭→코드 — _krx_name_to_code와 동일 데이터 소스)에서
+    name으로 시작하면서 더 긴 다른 상장사명을 "계열 후보"로 찾는다(예: '화신'→'화신정공').
+    name 자체가 2자 미만이면 매칭 과다(노이즈) 위험이 커 스킵. 우선주(접미사 '우'/'N우'/'N우B')는
+    같은 회사의 다른 주식일 뿐 별도 계열사가 아니므로 제외. 반환은 파생명이 짧은(=더 직접적일
+    가능성이 높은) 순 최대 max_n개 — 참고용 후보일 뿐 자동매수 근거 아님(호출부에서 Gemini에게
+    '계열이란 이유만으로 추천 금지' 캐벗과 함께 전달)."""
+    import re as _re3
+    name = (name or "").strip()
+    if len(name) < 2:
+        return []
+    _pref_re = _re3.compile(r"^" + _re3.escape(name) + r"\d*우[A-Z]?$")
+    out = []
+    for nm, cd in master.items():
+        if nm == name or not nm.startswith(name) or len(nm) <= len(name):
+            continue
+        if _pref_re.match(nm):                     # 우선주는 계열사 아님(동일회사 다른 주식)
+            continue
+        out.append((nm, cd))
+    out.sort(key=lambda x: len(x[0]))
+    return out[:max_n]
 
 
 def _verdict_tag(level, price_bad=False, is_bad=False, quant_basis=False):
