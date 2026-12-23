@@ -906,6 +906,16 @@ _DAYTRADE_KINDS = ("시가저격", "진입", "조기포착", "급증진입", "�
 # 누락돼 있었음 — 적중 종목을 "놓침"으로 잘못 세는 과소집계 버그.
 _OVERNIGHT_KINDS = ("종배픽", "브리핑", "대체종배")
 
+# [7.154] 갭상승 역분석(check_gap_analysis)에서 실제 갭상승 역분석 리포트 제보로 발견 — AP위성·
+#   화신정공처럼 check_dart_disclosures가 전날 "공시발굴"(🎯진입후보)·"자사주반전"(판정B)으로
+#   이미 잡아둔 종목도, _OVERNIGHT_KINDS에 이 두 kind가 없어서 "❓미예측(놓침)"으로 과소집계되는
+#   문제(7.112와 같은 결함 유형: 판정 kind 목록이 실제 발신 kind 전체를 못 따라감). 공시 캐치는
+#   check_dart_disclosures 자체 설명대로 "마감후 공시는 익일 대응 가치 큼"이라 성격상 오버나이트
+#   픽과 동일하게 "전날 잡아서 다음날 결과보는" 신호 — check_gap_analysis의 적중 판정에만 한정
+#   적용(scorecard_report의 "🌒 어제 저녁 종배·브리핑" 라벨·check_premarket 유니버스는 영향 없음
+#   — 둘 다 그대로 두는 게 맞는지는 별개 판단 필요해 이번엔 건드리지 않음).
+_GAP_PRED_KINDS = _OVERNIGHT_KINDS + ("공시발굴", "자사주반전")
+
 # [7.152] 사용자 요청("저성과 신호 발송 축소/중단") — 7.150 버그수정 후 실측된 --analyze 승률·평균수익
 #   기준으로 승률<50%·평균 손실인 신호들의 텔레그램 발송만 끈다: 진입(54건·31%·-3.2%),
 #   시가저격(501건·42%·-2.0%), 15분봉(306건·39%·-2.5%), 재료투매반등(86건·35%·-2.5%),
@@ -6603,7 +6613,9 @@ def check_gap_analysis(token, key, secret, now_kst, state, token_tg, chat_id, ge
     """[V24.0] 아침 갭상승 원인 역분석(09:03~09:12, 당일 1회) — 오늘 실제 갭상승 종목을 역추적.
     ①어제 브리핑/종배픽/대체종배 예측 적중 여부(검증) ②Gemini로 공통 원인(테마·뉴스·미국장) 분석(학습).
     [7.112] 적중 판정 기준을 _OVERNIGHT_KINDS로 교체 — 전엔 "브리핑"·"종배픽"만 봐서, 더 자주
-    도는 대체종배가 전날 저녁에 이미 잡은 종목도 "미예측(놓침)"으로 과소집계되고 있었음."""
+    도는 대체종배가 전날 저녁에 이미 잡은 종목도 "미예측(놓침)"으로 과소집계되고 있었음.
+    [7.154] 적중 판정을 _GAP_PRED_KINDS(=_OVERNIGHT_KINDS + "공시발굴"·"자사주반전")로 재확대 —
+    DART 공시로 전날 이미 잡은 종목도 "미예측(놓침)"으로 과소집계되던 문제 수정."""
     m = now_kst.hour * 60 + now_kst.minute
     if not ((9 * 60 + 3) <= m <= (9 * 60 + 12)):
         return
@@ -6622,7 +6634,7 @@ def check_gap_analysis(token, key, secret, now_kst, state, token_tg, chat_id, ge
     try:
         with open(SCORECARD_FILE, encoding="utf-8") as f:
             _sc = json.load(f)
-        _pred = {r["code"] for r in _sc if r.get("date") == yday and r.get("kind") in _OVERNIGHT_KINDS}
+        _pred = {r["code"] for r in _sc if r.get("date") == yday and r.get("kind") in _GAP_PRED_KINDS}
     except Exception:
         pass
     _lines, _hit_n = [], 0

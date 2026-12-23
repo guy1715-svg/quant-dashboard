@@ -118,6 +118,47 @@
   탭은 7.61에서 같은 문제를 해결했음(pick_history.json을 GitHub data 브랜치에 별도 업로드) —
   `📊 성과 분석` 탭이 쓰는 `signal_scorecard.json` 쪽은 같은 방식을 아직 적용 안 함(다음 후보).
 
+### 7.154 버그수정 — 갭상승 역분석(check_gap_analysis)이 DART 공시 캐치를 "놓침"으로 과소집계
+
+**배경**: 12/23 아침 갭상승 역분석에서 아주IB투자(+11.5%)·AP위성(+5.2%)이 "미예측(놓침)"으로
+나왔는데, AP위성 건의 AI 분석이 "② 전날 미리 감지 가능(장마감 직후 계약 공시) → 다음에
+잡으려면: DART 장마감 직후 단일판매·공급계약 속보 알림 설정"이라고 지적. 코드를 보니
+`check_dart_disclosures`는 이미 07:00~20:00 전체(V25.16, 삼성전기 놓침 대응으로 마감후
+공시까지 커버하도록 확대됨)를 감시하며 호재 공시를 "공시발굴"(🎯진입후보)·"자사주반전"
+(판정B)으로 실제 텔레그램 발송·`_log_signal` 기록까지 하고 있음 — 즉 이미 잡고 있을 가능성이
+있는데도 `check_gap_analysis`가 "놓침"이라 단정하는 건 앞뒤가 안 맞음.
+
+**원인**: `check_gap_analysis`의 적중 판정(`_pred`)이 `_OVERNIGHT_KINDS = ("종배픽","브리핑",
+"대체종배")`만 보는데, `check_dart_disclosures`가 로깅하는 kind는 "공시발굴"·"자사주반전"이라
+이 집합에 없음 — DART로 전날 실제로 잡아서 알림까지 보낸 종목도 전부 "❓미예측(놓침)"으로
+집계되는 구조적 버그. 7.112("_pred 판정 기준이 특정 kind만 보고 과소집계 — 대체종배 누락")와
+동일한 결함 유형이 재발한 것으로, 같은 상수를 쓰는 다른 2곳(`_scorecard_report`의 "🌒 어제
+저녁 종배·브리핑" 라벨, `check_premarket`의 "조기감지 유니버스")까지 전부 grep으로 점검함.
+
+**수정**: `_OVERNIGHT_KINDS` 정의부 바로 아래에 `_GAP_PRED_KINDS = _OVERNIGHT_KINDS +
+("공시발굴", "자사주반전")`를 신설해 `check_gap_analysis`의 `_pred` 판정에만 적용. `_OVERNIGHT_
+KINDS` 자체는 건드리지 않음 — `_scorecard_report`의 "어제 저녁" 라벨은 공시발굴/자사주반전처럼
+낮 시간대에도 발생하는 신호를 섞으면 라벨이 어색해지고, `check_premarket`의 조기감지 유니버스
+확장은 이번 제보 범위를 벗어나는 별개 판단이라 이번엔 건드리지 않음(필요하면 다음에 검토).
+
+**검증**: `test_gap_analysis_dart_credit.py`(신규) — 가짜 `signal_scorecard.json`에 전날
+"공시발굴"·"자사주반전"·"종배픽"·"진입"(무관 kind) 4종 + 기록 없는 1종을 두고
+`check_gap_analysis`를 실행, 발송된 텔레그램 메시지를 캡처해 확인: 공시발굴·자사주반전
+캐치가 신규로 "🎯예측적중"이 되는지(수정 목표), 종배픽 캐치가 계속 적중 처리되는지(7.112
+회귀 확인), `_GAP_PRED_KINDS`에 없는 "진입" kind와 기록 없는 종목은 여전히 "❓미예측(놓침)"
+인지(과잉 확대 방지 가드), 최종 적중 집계가 정확히 "3/5종"인지까지 전부 통과.
+기존 전체 테스트(`test_dart_marketcap_filter`·`test_kospi200_rebalance`·
+`test_send_telegram_multi`·`test_telegram_commands`·`test_analyze_history_datebug`·
+`test_analyze_safety_guard`·`test_nxt_untradable_bonus`·`test_signal_mute`·
+`test_affiliate_screening`) 전부 재통과, 회귀 없음. `py_compile` 통과.
+
+**사용자 영향**: DART 공시로 이미 잡아서 알림을 보낸 종목이라면 다음날 갭상승 역분석에서
+더 이상 "놓침"으로 잘못 표시되지 않음 — 실제 탐지율이 리포트에 더 정확히 반영됨. 단, 이번
+12/23 제보의 아주IB투자·AP위성이 "진짜로" DART 공시발굴에 잡혔었는지는 샌드박스에서 실제
+`signal_scorecard.json`을 볼 수 없어 확인 불가 — 이 수정은 "잡았는데도 놓침으로 잘못 표시되는"
+구조적 가능성을 없앤 것이고, 애초에 전혀 못 잡은 경우라면(예: 아주IB투자처럼 테마순환성 재료)
+이번 수정과 무관하게 여전히 놓침으로 남음.
+
 ### 7.153 신규 기능 — 저녁브리핑에 모회사-자회사 실적 괴리 스크리닝 추가
 
 **배경**: 12/22 아침 갭상승 역분석(`check_gap_analysis`)에서 화신정공(+3.9%)이 "미예측(놓침)"으로
