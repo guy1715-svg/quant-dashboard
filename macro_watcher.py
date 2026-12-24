@@ -8810,6 +8810,11 @@ def check_premarket(token, key, secret, now_kst, state, token_tg, chat_id, lineu
     if sent.get("_day") != today:
         sent = {"_day": today}
     # [V24.1] 1차 조기감지 유니버스 = 라인업 + 어제 브리핑/종배 예측 + 내 관심종목(예측이 8시 NXT에 벌써 반응하나)
+    # [7.155] 사용자 요청 — DART 공시발굴·자사주반전(check_dart_disclosures가 전날 실제로 캐치해
+    #   알림까지 보낸 종목)도 "어제예측" 유니버스에 포함. _GAP_PRED_KINDS(7.154에서 같은 목적으로
+    #   신설)를 그대로 재사용 — _OVERNIGHT_KINDS 자체를 바꾸면 다른 사용처(_scorecard_report의
+    #   "어제 저녁" 라벨)까지 영향받아 지난번엔 범위를 좁혀뒀었는데, 이번엔 사용자가 조기감지
+    #   유니버스 확장을 명시적으로 요청해 여기서만 _GAP_PRED_KINDS로 교체.
     _univ, _seen = [], set()
     for _c, _n in lineup:
         if _c not in _seen:
@@ -8819,7 +8824,7 @@ def check_premarket(token, key, secret, now_kst, state, token_tg, chat_id, lineu
         with open(SCORECARD_FILE, encoding="utf-8") as f:
             _sc = json.load(f)
         for r in _sc:
-            if r.get("date") == yday and r.get("kind") in _OVERNIGHT_KINDS and r.get("code") not in _seen:
+            if r.get("date") == yday and r.get("kind") in _GAP_PRED_KINDS and r.get("code") not in _seen:
                 _univ.append((r["code"], r.get("name", r["code"]), "어제예측")); _seen.add(r["code"])
     except Exception:
         pass
